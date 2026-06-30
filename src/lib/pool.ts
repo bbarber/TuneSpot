@@ -10,11 +10,13 @@ import {
   backfillPopularity,
   normalizeTrack,
 } from './library'
-import { bucketsForGenres } from './genres'
+import { bucketsForGenres, isExcludedOnly, ALL_GENRE_KEY } from './genres'
+import { SpotifyApiError } from './apiClient'
 import type { SongPool, SourceKey, Track } from '../types'
 import type { RawTrack } from './spotifyTypes'
 
-const CACHE_KEY = 'sl_pool_v1'
+// v2: pool now keeps untagged tracks (buckets may be empty); old caches are stale.
+const CACHE_KEY = 'sl_pool_v2'
 const CACHE_TTL = 1000 * 60 * 60 * 12 // 12h
 
 const SOURCE_FETCHERS: Record<SourceKey, () => Promise<RawTrack[]>> = {
@@ -41,16 +43,26 @@ export async function buildPool(
   let done = 0
   const tick = (label: string) => onProgress(label, ++done / steps)
 
-  // 1) Gather raw tracks from each selected source.
+  // 1) Gather raw tracks from each selected source. Track failures so we can
+  //    distinguish "API denied access" from "library is genuinely empty".
   const raw: RawTrack[] = []
+  const errors: unknown[] = []
+  let succeeded = 0
   for (const src of sources) {
     onProgress(`Loading ${SOURCE_LABELS[src]}…`, done / steps)
     try {
       raw.push(...(await SOURCE_FETCHERS[src]()))
+      succeeded += 1
     } catch (e) {
       console.warn(`Source "${src}" failed:`, e)
+      errors.push(e)
     }
     tick(`Loaded ${SOURCE_LABELS[src]}`)
+  }
+
+  // If every source errored, surface the real cause instead of "no songs".
+  if (succeeded === 0 && errors.length > 0) {
+    throw toAccessError(errors[0])
   }
 
   // 2) Normalize + dedupe by id, keeping the higher-popularity record.
@@ -69,23 +81,55 @@ export async function buildPool(
   await backfillPopularity(tracks)
   tick('Popularity ready')
 
-  // 4) Attach genre buckets from artist genres.
+  // 4) Attach genre buckets from artist genres. Genre lookup is best-effort:
+  //    if it fails we keep all tracks as untagged ("Mixed") rather than failing.
   onProgress('Fetching genres…', done / steps)
   const artistIds = tracks.flatMap((t) => t.artists.map((a) => a.id))
-  const genreMap = await getArtistGenres(artistIds)
+  let genreMap = new Map<string, string[]>()
+  try {
+    genreMap = await getArtistGenres(artistIds)
+  } catch (e) {
+    console.warn('Genre lookup failed; treating all tracks as Mixed.', e)
+  }
   for (const t of tracks) {
     const rawGenres = t.artists.flatMap((a) => genreMap.get(a.id) ?? [])
     t.buckets = bucketsForGenres(rawGenres)
+    ;(t as Track & { _excluded?: boolean })._excluded = isExcludedOnly(rawGenres, t.buckets)
   }
   tick('Genres attached')
 
-  // 5) Keep only tracks in a kept bucket with a known popularity.
-  tracks = tracks.filter((t) => (t.buckets?.length ?? 0) > 0 && !Number.isNaN(t.popularity))
+  // 5) Keep tracks with a known popularity that aren't explicitly jazz/classical.
+  //    Untagged tracks are KEPT (available under "Mixed") so sparse-genre
+  //    libraries still produce a playable pool.
+  tracks = tracks.filter((t) => {
+    const meta = t as Track & { _excluded?: boolean }
+    return !Number.isNaN(t.popularity) && !meta._excluded
+  })
+  // Strip the internal marker before caching.
+  for (const t of tracks) delete (t as Track & { _excluded?: boolean })._excluded
   tick('Done')
 
+  if (tracks.length === 0 && raw.length === 0) {
+    throw new Error(
+      'No tracks were found in the selected sources. Try enabling more sources (Liked Songs, Playlists, Saved Albums, Top Tracks).'
+    )
+  }
+
   const pool: SongPool = { builtAt: Date.now(), sources, tracks }
-  saveCache(pool)
+  if (tracks.length > 0) saveCache(pool) // never cache an empty pool
   return pool
+}
+
+/** Convert a failed-fetch error into a user-facing message (dev-mode aware). */
+function toAccessError(e: unknown): Error {
+  if (e instanceof SpotifyApiError && (e.status === 403 || e.status === 401)) {
+    return new Error(
+      'Spotify denied access to your library (HTTP ' +
+        e.status +
+        '). This app may be in Spotify Development Mode, which only allows accounts the owner has added. Ask the owner to add your Spotify account under the app’s User Management.'
+    )
+  }
+  return e instanceof Error ? e : new Error(String(e))
 }
 
 export function loadCache(): SongPool | null {
@@ -111,11 +155,13 @@ export function clearCache(): void {
   localStorage.removeItem(CACHE_KEY)
 }
 
-/** Track counts per genre bucket at/above a popularity floor (for the picker). */
+/** Track counts per genre bucket at/above a popularity floor (for the picker).
+ *  Always includes the synthetic ALL_GENRE_KEY ("Mixed") = every track. */
 export function genreCounts(pool: SongPool, minPopularity: number): Record<string, number> {
   const counts: Record<string, number> = {}
   for (const t of pool.tracks) {
     if (t.popularity < minPopularity) continue
+    counts[ALL_GENRE_KEY] = (counts[ALL_GENRE_KEY] ?? 0) + 1
     for (const b of t.buckets ?? []) counts[b] = (counts[b] ?? 0) + 1
   }
   return counts
@@ -123,8 +169,27 @@ export function genreCounts(pool: SongPool, minPopularity: number): Record<strin
 
 export function candidatesFor(pool: SongPool, genreKey: string, minPopularity: number): Track[] {
   return pool.tracks.filter(
-    (t) => (t.buckets ?? []).includes(genreKey) && t.popularity >= minPopularity
+    (t) =>
+      t.popularity >= minPopularity &&
+      (genreKey === ALL_GENRE_KEY || (t.buckets ?? []).includes(genreKey))
   )
+}
+
+/**
+ * Like candidatesFor, but if nothing matches at the requested floor it
+ * progressively relaxes the popularity requirement so a player is never stuck
+ * with an empty genre (smaller / less-mainstream libraries).
+ */
+export function candidatesWithFallback(
+  pool: SongPool,
+  genreKey: string,
+  minPopularity: number
+): Track[] {
+  for (const floor of [minPopularity, Math.floor(minPopularity / 2), 0]) {
+    const c = candidatesFor(pool, genreKey, floor)
+    if (c.length > 0) return c
+  }
+  return []
 }
 
 /**

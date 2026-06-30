@@ -29,5 +29,7 @@ export const SCOPES = [
 export const SNIPPET_STAGES_MS = [1000, 2000, 4000, 7000, 11000, 16000]
 export const MAX_GUESSES = SNIPPET_STAGES_MS.length
 
-// Default popularity floor ("very popular songs").
-export const DEFAULT_MIN_POPULARITY = 45
+// Default popularity floor. Kept moderate so less-mainstream libraries still
+// produce a pool; the cubic popularity weighting in pickWeighted does the heavy
+// lifting of favoring hits. Users can raise this in Setup.
+export const DEFAULT_MIN_POPULARITY = 30

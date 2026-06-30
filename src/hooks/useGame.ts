@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { candidatesFor, pickWeighted } from '../lib/pool'
+import { candidatesWithFallback, pickWeighted } from '../lib/pool'
 import { getIntroStart } from '../lib/analysis'
 import { isSameSong } from '../lib/matching'
 import { initPlayer, playSnippet, pause } from '../lib/player'
@@ -21,7 +21,7 @@ export function useGame(pool: SongPool, genreKey: string, minPopularity: number)
 
   const playedIds = useRef<Set<string>>(new Set())
 
-  const candidates = candidatesFor(pool, genreKey, minPopularity)
+  const candidates = candidatesWithFallback(pool, genreKey, minPopularity)
   const stageIndex = Math.min(guesses.length, MAX_GUESSES - 1)
 
   const pickSong = useCallback(async () => {

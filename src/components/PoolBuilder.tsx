@@ -34,7 +34,7 @@ export function PoolBuilder({
         })
         if (!pool.tracks.length) {
           onError(
-            'No popular tracks in those genres were found in your library. Try adding more sources or lowering the popularity filter.'
+            'No playable songs were found in your library for the selected sources. Try enabling more sources, then rebuild.'
           )
           return
         }
